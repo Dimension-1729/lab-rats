@@ -169,7 +169,7 @@ app.use('/c2', express.static(path.join(__dirname, 'c2'), {
     }
 }));
 
-const UPLOADS_DIR = path.join(__dirname, 'uploads');
+const UPLOADS_DIR = process.env.C2_UPLOADS_DIR || path.join(__dirname, 'uploads');
 if (!fs.existsSync(UPLOADS_DIR)) {
     fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
@@ -181,7 +181,7 @@ const pendingResponses = new Map();
 const longPollWaiters = new Map(); // deviceId -> Array of res objects
 const exfiltratedFiles = [];
 
-const DATA_FILE = path.join(__dirname, 'devices.json');
+const DATA_FILE = process.env.C2_DATA_FILE || path.join(__dirname, 'devices.json');
 
 function loadData() {
     try {
