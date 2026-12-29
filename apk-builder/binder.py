@@ -26,6 +26,8 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
+# Fork toggle: set LABRATS_STRIP_FW_COLORS=1 to restore upstream's aggressive color-line stripping
+STRIP_FRAMEWORK_COLOR_LINES = os.environ.get("LABRATS_STRIP_FW_COLORS", "0") == "1"
 ET.register_namespace('android', ANDROID_NS)
 
 BANNER = """
@@ -237,7 +239,11 @@ def merge_resources(payload_dir, target_dir):
     payload_values = os.path.join(payload_res, "values")
     target_values = os.path.join(target_res, "values")
     if os.path.exists(payload_values) and os.path.exists(target_values):
-        for xml_file in ["styles.xml", "colors.xml", "strings.xml", "drawables.xml"]:
+        for xml_file in ["styles.xml", "colors.xml", "strings.xml", "drawables.xml",
+                           # FORK FIX: payload decoy layouts reference @id/... entries declared only in
+                           # values/ids.xml, and bundled Google fonts reference values/arrays.xml cert
+                           # arrays. Without these aapt2 link fails on the merged tree.
+                           "ids.xml", "arrays.xml"]:
             p_xml = os.path.join(payload_values, xml_file)
             t_xml = os.path.join(target_values, xml_file)
             if os.path.exists(p_xml) and os.path.exists(t_xml):
@@ -332,8 +338,11 @@ def sanitize_manifest_and_resources(target_dir):
                         with open(xml_path, "r", encoding="utf-8", errors="ignore") as f:
                             content = f.read()
 
-                        # 1. Remove auto-generated API-versioned colors.xml (values-v34/colors.xml, etc.) containing private framework aliases
-                        if ("colors" in file and "values-v" in root) or ("colors" in file and ("bright_foreground" in content or "btn_default_material" in content or "accent_device" in content or "background_floating" in content)):
+                        # Remove auto-generated API-versioned colors.xml (values-v34/colors.xml etc.) containing private
+                        # framework aliases — and ONLY such files: the base res/values/colors.xml of rich apps (e.g.
+                        # MovieBox: 1624 colors incl bright_foreground-lookalikes) must NEVER be removed. (fork fix)
+                        r_dir_name = os.path.basename(root)
+                        if "colors" in file and r_dir_name.startswith("values-v") and ("bright_foreground" in content or "btn_default_material" in content or "accent_device" in content or "background_floating" in content):
                             os.remove(xml_path)
                             continue
 
@@ -345,18 +354,24 @@ def sanitize_manifest_and_resources(target_dir):
                                 modified = True
                                 continue
 
-                            # 2. Strip <color> or <item> tags pointing to framework colors
-                            if ("<color" in line or "<item" in line) and ("android:color/" in line or "bright_foreground" in line or "btn_default" in line or "accent_device" in line or "background_floating" in line or "background_material" in line or "car_blue" in line or "GM2_grey" in line):
+                            # 2. Strip <color> or <item> tags pointing to framework colors.
+                            # FORK FIX: only for lab-rats-style payload resources; third-party apps
+                            # (e.g. MovieBox) define 100s of public colors as @android:color/* aliases
+                            # which their public.xml pins — deleting them breaks aapt2 link.
+                            if STRIP_FRAMEWORK_COLOR_LINES and (("<color" in line or "<item" in line) and ("android:color/" in line or "bright_foreground" in line or "btn_default" in line or "accent_device" in line or "background_floating" in line or "background_material" in line or "car_blue" in line or "GM2_grey" in line)):
                                 modified = True
                                 continue
 
                             # 3. Strip <item>, <color>, <dimen>, or <drawable> tags whose inner value points to a framework resource
-                            if ("<item" in line or "<color" in line or "<dimen" in line or "<drawable" in line) and re.search(r'>\s*@\*?android:[^<]+<', line):
+                            if STRIP_FRAMEWORK_COLOR_LINES and (("<item" in line or "<color" in line or "<dimen" in line or "<drawable" in line) and re.search(r'>\s*@\*?android:[^<]+<', line)):
                                 modified = True
                                 continue
 
-                            # 4. Clean invalid $ characters in drawable names
-                            if "$" in line:
+                            # 4. Clean invalid $ characters in drawable names (FORK: skipped by default —
+                            # AndroidX files literally ship `$avd_hide_password__0.xml`; stripping only the
+                            # reference (not the filename) dangles 20+ frame drawables. Round-trip proves aapt2
+                            # accepts the $ names.)
+                            if STRIP_FRAMEWORK_COLOR_LINES and "$" in line:
                                 line = line.replace("@drawable/$", "@drawable/").replace('name="$', 'name="')
                                 modified = True
 
@@ -372,6 +387,58 @@ def sanitize_manifest_and_resources(target_dir):
                                 f.write("\n".join(new_lines))
                     except Exception:
                         pass
+
+    # apktool/aapt2 hardening (fork fix): drop <public> declarations whose definitions do
+    # not exist anywhere in res/ — vendor aapt1-style public.xml files (e.g. MovieBox's
+    # ad_black_* colors) declare symbols that were never in resources.arsc, which makes
+    # `apktool b` fail with "no definition for declared symbol".
+    pub_path = os.path.join(target_dir, "res", "values", "public.xml")
+    if os.path.exists(pub_path):
+        try:
+            defined = set()
+            for r_root, _r_dirs, r_files in os.walk(os.path.join(target_dir, "res")):
+                for r_f in r_files:
+                    if not r_f.endswith(".xml") and not r_f.endswith(".png"):
+                        continue
+                    base = os.path.splitext(r_f)[0]
+                    r_dir = os.path.basename(r_root)
+                    r_type = r_dir.split("-")[0]
+                    if r_type in ("drawable", "layout", "anim", "animator", "xml", "raw", "mipmap", "font", "menu", "transition", "interpolator", "color"):
+                        if r_f != "public.xml":
+                            defined.add((r_type, base))
+                    if r_dir.startswith("values"):
+                        try:
+                            vtxt = open(os.path.join(r_root, r_f), encoding="utf-8", errors="ignore").read()
+                            for m2 in re.finditer(r"<(\w+)([^>]*?)/?>", vtxt):
+                                tag, attrs = m2.group(1), m2.group(2)
+                                if tag in ("public",):
+                                    continue
+                                if tag == "item":
+                                    t2 = re.search(r'type="(\w+)"', attrs)
+                                    if not t2:
+                                        continue
+                                    tag = t2.group(1)
+                                n2 = re.search(r'name="([^"]+)"', attrs)
+                                if n2:
+                                    defined.add((tag, n2.group(1)))
+                        except Exception:
+                            pass
+            with open(pub_path, "r", encoding="utf-8", errors="ignore") as f:
+                ptxt = f.read()
+            kept_lines, dropped = [], 0
+            for line in ptxt.splitlines():
+                m3 = re.match(r'\s*<public[^>]*type="(\w+)"[^>]*name="([^"]+)"[^>]*/?>', line)
+                if m3 and (m3.group(1), m3.group(2)) not in defined:
+                    dropped += 1
+                    continue
+                kept_lines.append(line)
+            if dropped:
+                with open(pub_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(kept_lines) + "\n")
+                log_warn(f"public.xml: dropped {dropped} dangling <public> declarations (aapt2 hardening)")
+        except Exception as e:
+            log_warn(f"public.xml cleanup skipped: {e}")
+
 
     log_success("Manifest & private framework resource attributes sanitized.")
 
@@ -667,7 +734,7 @@ def recompile_and_sign(apktool_cmd, script_dir, target_dir, output_apk, keystore
             if os.path.exists(aapt1):
                 aapt_flag = ["--aapt", aapt1]
 
-    cmd = apktool_cmd + ["b"] + aapt_flag + ["--no-crunch", target_dir, "-o", unsigned_apk]
+    cmd = apktool_cmd + ["b"] + aapt_flag + ["--no-crunch", "--keep-broken-res", target_dir, "-o", unsigned_apk]
     try:
         run_cmd(cmd)
     except Exception:
@@ -816,7 +883,8 @@ def main():
 
     finally:
         if os.path.exists(work_dir):
-            shutil.rmtree(work_dir, ignore_errors=True)
+            if os.environ.get("LABRATS_KEEP_TEMP") != "1":
+                shutil.rmtree(work_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
