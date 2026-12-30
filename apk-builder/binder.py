@@ -1019,9 +1019,16 @@ def relocate_clashing_classes(target_dir):
         man_names = set(re.findall(r'android:name="([\w.]+)"', open(man_path, encoding="utf-8", errors="ignore").read()))
     except Exception:
         pass
+    # FORK: relocate WHOLE PACKAGES (any package with >=1 clash) — a library family split
+    # across worlds (payload's NanoHTTPD moved but its un-clashed inner classes stayed
+    # bare) resolves those inner refs to the HOST's same-named classes; the accept thread
+    # died silently on a swallowed VerifyError (orphan LISTEN, growing backlog, no logs).
+    clash_pkgs = set(rel.rsplit("/", 1)[0] for rel in clash)
     mapping = {}
     skipped = 0
-    for rel in clash:
+    for rel in sorted(D):
+        if rel.rsplit("/", 1)[0] not in clash_pkgs:
+            continue
         dotted = rel[:-6].replace("/", ".")
         if dotted in man_names:
             skipped += 1
